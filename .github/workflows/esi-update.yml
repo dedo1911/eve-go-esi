@@ -1,0 +1,114 @@
+# When ESI lists a new compatibility date, regenerate the client and open a
+# pull request with the operations and schemas that changed. Merging and
+# tagging a release stay manual, because a new date can remove routes or change
+# types.
+#
+# A CronJob in the maintainer's cluster starts it through workflow_dispatch when
+# SpecVersion on master is behind. The schedule below is a fallback, since on a
+# repo this quiet GitHub fires it hours late or not at all.
+#
+# It needs "Allow GitHub Actions to create and approve pull requests" in the
+# repository settings, under Actions > General. Pull requests opened with
+# GITHUB_TOKEN don't start the test workflow, so the tests run here first.
+name: ESI update
+
+on:
+  schedule:
+    - cron: '30 15 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: esi-update
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Regenerate the client
+        id: generate
+        run: |
+          go run ./internal/esigen | tee "$RUNNER_TEMP/report.txt"
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "up to date" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Last line of the report: "2026-11-19: 208 operations in 42 files".
+          read -r date count < <(sed -nE 's/^([0-9]{4}-[0-9]{2}-[0-9]{2}): ([0-9]+) operations in .*/\1 \2/p' "$RUNNER_TEMP/report.txt")
+          [ -n "$date" ] && [ -n "$count" ] || { echo "cannot read the date from the report"; exit 1; }
+          sed -i -E "s/[0-9]+ of them for compatibility date [0-9-]+/$count of them for compatibility date $date/" README.md
+          { echo "update=true"; echo "date=$date"; echo "branch=esi-$date"; } >> "$GITHUB_OUTPUT"
+
+      - name: Look for an earlier pull request
+        if: steps.generate.outputs.update == 'true'
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.generate.outputs.branch }}
+        run: |
+          # An open one may hold fixes made by hand, and one closed without
+          # merging was turned down. Leave both alone.
+          url=$(gh pr list --head "$BRANCH" --state all --json state,url \
+            --jq 'map(select(.state != "MERGED")) | .[0].url // empty')
+          if [ -n "$url" ]; then
+            echo "$BRANCH already has a pull request: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "open=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "open=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Test
+        if: steps.pr.outputs.open == 'true'
+        run: |
+          go vet -tags live ./...
+          go test -race ./...
+          # A cached answer that expires halfway, or a hiccup of ESI, fails the
+          # live tests now and then.
+          for i in 1 2 3; do
+            go test -count=1 -tags live -run Live ./... && break
+            [ $i = 3 ] && exit 1
+            sleep 60
+          done
+
+      - name: Open the pull request
+        if: steps.pr.outputs.open == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DATE: ${{ steps.generate.outputs.date }}
+          BRANCH: ${{ steps.generate.outputs.branch }}
+        run: |
+          title="Update to ESI compatibility date $DATE"
+          {
+            echo "Changes in ESI's spec, as reported by the generator:"
+            echo
+            echo '```'
+            # GitHub refuses bodies over 65536 characters.
+            head -c 60000 "$RUNNER_TEMP/report.txt"
+            echo '```'
+            echo
+            echo "vet, the unit tests and the live tests passed in [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+          } > "$RUNNER_TEMP/body.md"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -q -c "$BRANCH"
+          git add -A
+          git commit -q -m "$title"
+          # Forced for a branch left over from a merged pull request, or from a
+          # run that pushed and then failed to open one.
+          git push -q --force origin "$BRANCH"
+          gh pr create --base master --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md" | tee -a "$GITHUB_STEP_SUMMARY"
