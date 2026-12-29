@@ -5,8 +5,10 @@
 // [SpecVersion], so ESI answers with the shapes the types were generated
 // from even after it changes a route.
 //
-// The package depends only on the standard library. It does not log pilots in
-// or refresh tokens, and it does not cache or throttle: each of those fits in
+// This package only makes the calls. The packages next to it add what an
+// application usually needs around them, and each works without the others:
+// esisso logs characters in and refreshes their tokens, esilimit stays inside
+// ESI's limits, esicache keeps responses until they expire. The last two go into
 // the http.Client given to [WithHTTPClient].
 package esi
 
@@ -67,7 +69,7 @@ func WithTenant(tenant string) Option { return func(c *Client) { c.tenant = tena
 // Failed requests count against ESI's error limit, so keep n small.
 func WithRetries(n int) Option { return func(c *Client) { c.retries = max(n, 0) } }
 
-// NewClient returns a client that identifies itself as userAgent. CCP asks for
+// NewClient returns a client that identifies itself as userAgent. ESI asks for
 // an application name and a way to reach its author.
 func NewClient(userAgent string, opts ...Option) *Client {
 	c := &Client{
@@ -178,6 +180,11 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 
 func retryable(resp *Response, err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	// esilimit held the request back.
+	var held interface{ NoRetry() bool }
+	if errors.As(err, &held) && held.NoRetry() {
 		return false
 	}
 	if resp == nil {
